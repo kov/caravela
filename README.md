@@ -39,7 +39,7 @@ caravela scroll <up|down> [pixels]
 caravela eval <expr>
 caravela screenshot <path> [--full-page]
 caravela wait (--selector <css> | --load) [--timeout MS]
-caravela cookies export <path> | import <path>
+caravela cookies export <path> | import <path> | persist [--domain S] [--days N]
 
 caravela display start | stop | status
 caravela browser status | install | upgrade | rollback | reset-profile

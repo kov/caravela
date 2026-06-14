@@ -1,7 +1,33 @@
-//! Small cross-platform process helpers shared by the display and session
-//! managers.
+//! Small cross-platform process and locking helpers shared by the display and
+//! session managers.
 
+use std::fs::{File, OpenOptions};
+use std::path::Path;
 use std::process::{Command, Stdio};
+
+/// Holds an exclusive advisory lock on a file; released when dropped.
+///
+/// Used to serialise "start the shared resource if it isn't running" so two
+/// processes racing to launch (e.g. weston, or the browser) don't both spawn.
+pub struct FileLock {
+    _file: File,
+}
+
+/// Acquire an exclusive advisory lock on `path`, blocking until it is free.
+///
+/// The lock is advisory (other lockers cooperate) and is released when the
+/// returned guard is dropped or the process exits.
+pub fn acquire_lock(path: &Path) -> Result<FileLock, String> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .map_err(|err| format!("failed to open lock file {}: {err}", path.display()))?;
+    file.lock()
+        .map_err(|err| format!("failed to acquire lock {}: {err}", path.display()))?;
+    Ok(FileLock { _file: file })
+}
 
 /// Returns true if a process with `pid` exists and is signalable.
 ///

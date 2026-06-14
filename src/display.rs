@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::util::{is_pid_alive, terminate_pid};
+use crate::util::{acquire_lock, is_pid_alive, terminate_pid};
 
 /// Default RDP listen address for the managed display.
 pub const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:3389";
@@ -40,6 +40,7 @@ pub struct DisplayManager {
     weston_log: PathBuf,
     rdp_tls_cert: PathBuf,
     rdp_tls_key: PathBuf,
+    lock_file: PathBuf,
 }
 
 impl DisplayManager {
@@ -52,6 +53,7 @@ impl DisplayManager {
             weston_log: display_dir.join("weston.log"),
             rdp_tls_cert: display_dir.join("rdp-tls.crt"),
             rdp_tls_key: display_dir.join("rdp-tls.key"),
+            lock_file: display_dir.join("display.lock"),
             display_dir,
         }
     }
@@ -145,7 +147,18 @@ impl DisplayManager {
     }
 
     /// Return the running session if there is one, otherwise start a new one.
+    ///
+    /// Concurrency-safe: the check-and-start is serialised by an advisory file
+    /// lock so two processes racing to start weston don't both bind the port.
     pub fn ensure_running(&self, listen_addr: &str) -> Result<DisplaySession, String> {
+        // Fast path: already running, no lock needed.
+        if let Some(session) = self.status()?.session {
+            return Ok(session);
+        }
+        self.ensure_display_dir()?;
+        let _lock = acquire_lock(&self.lock_file)?;
+        // Re-check under the lock: another process may have started it while we
+        // were waiting to acquire the lock.
         if let Some(session) = self.status()?.session {
             return Ok(session);
         }

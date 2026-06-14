@@ -239,6 +239,15 @@ fn cli_browse_happy_path() {
     }
     assert!(out(&start).contains("session started"), "{}", out(&start));
 
+    // Idempotent: a second start reuses the running session.
+    let restart = run_cfg(&["session", "start", "--headless", "--port", &port]);
+    assert!(restart.status.success(), "stderr: {}", err(&restart));
+    assert!(
+        out(&restart).contains("session already running"),
+        "{}",
+        out(&restart)
+    );
+
     let url = "data:text/html,<html><body><main><h1>Hi CLI</h1></main></body></html>";
     let nav = run_cfg(&["navigate", url]);
     assert!(nav.status.success(), "stderr: {}", err(&nav));

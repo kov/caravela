@@ -29,6 +29,24 @@ The session persists across commands. With the default (managed) display,
 caravela auto-starts a Weston RDP compositor; connect an RDP client to
 `127.0.0.1:3389` to watch.
 
+### Lifecycle & sharing — read this
+
+- **Shared and long-lived.** The display and the browser session are shared
+  resources. `session start` auto-starts the managed display if needed and is
+  **idempotent**: if a session is already running it is *reused*, not replaced
+  (you'll see `session already running`). Concurrent `start`s are safe — a file
+  lock ensures only one weston/browser is launched.
+- **Never auto-stopped.** Nothing is stopped implicitly. The session and the
+  display stay up until you explicitly run `session stop` / `display stop`.
+  **Don't stop them if another user may be relying on the session** — only stop
+  what you started, or when you know you're the sole user.
+- **One browser, one profile, one login.** There is a single browser process
+  with a single profile, so every command — and every concurrent caller —
+  shares the same tab, cookie jar, and login. Two callers driving the browser
+  at the same time will collide on the active page. caravela is built for one
+  driver at a time (with occasional pile-on); it does not yet isolate
+  concurrent users into separate tabs.
+
 ---
 
 ## Navigation
@@ -38,11 +56,12 @@ caravela navigate <url>     # goto with error detection
 caravela url                # print current URL
 ```
 
-`navigate` uses `page.goto()` with a 10s timeout for proper error detection
-(catches bad URLs, network errors). If the timeout fires but the page reached
-`interactive`/`complete` readyState (slow subresources), it treats that as
-success; otherwise it falls back to a JS `window.location.href` assignment with
-an 8s readyState wait.
+`navigate` prints the final URL, plus an `HTTP <status>` line for HTTP loads
+(absent for `data:`/`about:` URLs). It uses `page.goto()` with a 10s timeout
+for proper error detection (catches bad URLs, network errors). If the timeout
+fires but the page reached `interactive`/`complete` readyState (slow
+subresources), it treats that as success; otherwise it falls back to a JS
+`window.location.href` assignment with an 8s readyState wait.
 
 ---
 
@@ -144,10 +163,17 @@ Captures PNG. Useful for verifying state or inspecting visual layout.
 ```bash
 caravela cookies export cookies.json   # dump current cookies
 caravela cookies import cookies.json   # restore them into the session
+caravela cookies persist               # make session cookies durable in place
+caravela cookies persist --domain example.com --days 30
 ```
 
-Use to persist a logged-in session across restarts: log in once, export, then
-import into a fresh session later.
+Use `export`/`import` to move a logged-in session across machines or fresh
+sessions: log in once, export, then import later.
+
+Use `persist` to keep a login alive *in the current profile*: it rewrites
+in-memory session cookies (which die when the browser closes) as durable
+cookies, so the login survives a browser restart. `--domain` limits it to
+cookies whose domain contains that substring.
 
 ---
 

@@ -4,7 +4,7 @@
 //! library embedders can use them. The CLI is responsible for formatting.
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chromiumoxide::cdp::browser_protocol::network::{Cookie, CookieParam, TimeSinceEpoch};
 use chromiumoxide::page::ScreenshotParams;
@@ -54,18 +54,40 @@ pub struct Link {
     pub href: String,
 }
 
-/// Navigate to `url`, returning the final URL after any redirects.
-pub fn navigate(port: u16, url: &str) -> Result<String, String> {
+/// Result of a [`navigate`] call.
+#[derive(Debug, Clone)]
+pub struct NavResult {
+    /// The final URL after any redirects.
+    pub url: String,
+    /// HTTP status of the main navigation response, when one was observed.
+    /// `None` for non-HTTP loads (e.g. `data:`/`about:`) or when the
+    /// timeout-fallback path was taken.
+    pub status: Option<u16>,
+}
+
+/// Navigate to `url`, returning the final URL and main-response HTTP status.
+pub fn navigate(port: u16, url: &str) -> Result<NavResult, String> {
     let url = url.to_string();
     with_page(port, |page| async move {
         // page.goto() first for proper error detection (bad URLs, network
         // errors); fall back to JS assignment if it times out on slow
         // subresources but the document already reached interactive/complete.
-        let goto_result = tokio::time::timeout(Duration::from_secs(10), page.goto(&url)).await;
+        let goto = tokio::time::timeout(Duration::from_secs(10), async {
+            page.goto(&url)
+                .await
+                .map_err(|err| format!("navigation to {url} failed: {err}"))?;
+            Ok::<_, String>(page.wait_for_navigation_response().await.ok().flatten())
+        })
+        .await;
 
-        match goto_result {
-            Ok(Ok(_)) => {}
-            Ok(Err(err)) => return Err(format!("navigation to {url} failed: {err}")),
+        let mut status = None;
+        match goto {
+            Ok(Ok(response)) => {
+                status = response
+                    .and_then(|req| req.response.as_ref().map(|resp| resp.status))
+                    .and_then(|code| u16::try_from(code).ok());
+            }
+            Ok(Err(err)) => return Err(err),
             Err(_timeout) => {
                 let state = eval_on_page(&page, "document.readyState").await?;
                 let ready = state.as_str().unwrap_or("loading");
@@ -79,7 +101,10 @@ pub fn navigate(port: u16, url: &str) -> Result<String, String> {
         }
 
         let value = eval_on_page(&page, "window.location.href").await?;
-        Ok(value.as_str().unwrap_or(&url).to_string())
+        Ok(NavResult {
+            url: value.as_str().unwrap_or(&url).to_string(),
+            status,
+        })
     })
 }
 
@@ -173,6 +198,24 @@ pub fn type_text(port: u16, selector: &str, text: &str) -> Result<(), String> {
 pub fn find(port: u16, selector: &str, max_results: usize) -> Result<serde_json::Value, String> {
     let js = find_elements_js(selector, max_results);
     with_page(port, |page| async move { eval_on_page(&page, &js).await })
+}
+
+/// Whether any element matches `selector`.
+pub fn exists(port: u16, selector: &str) -> Result<bool, String> {
+    let sel_json = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".to_string());
+    let js = format!("!!document.querySelector({sel_json})");
+    with_page(port, |page| async move {
+        Ok(eval_on_page(&page, &js).await?.as_bool().unwrap_or(false))
+    })
+}
+
+/// Evaluate a JS expression and return the raw JSON value — for embedders that
+/// want structured results rather than the formatted string from [`eval`].
+pub fn eval_value(port: u16, expression: &str) -> Result<serde_json::Value, String> {
+    let expression = expression.to_string();
+    with_page(port, |page| async move {
+        eval_on_page(&page, &expression).await
+    })
 }
 
 /// Scroll the page up or down by `pixels`.
@@ -358,6 +401,65 @@ pub fn cookies_import(port: u16, path: &Path) -> Result<usize, String> {
             .set_cookies(params)
             .await
             .map_err(|err| format!("failed to set cookies: {err}"))?;
+        Ok(count)
+    })
+}
+
+/// Convert matching in-memory session cookies into durable ones so a login
+/// survives browser restarts. When `domain_filter` is given, only cookies whose
+/// domain contains that substring are affected. Returns the count persisted.
+pub fn cookies_persist(
+    port: u16,
+    domain_filter: Option<&str>,
+    ttl_days: f64,
+) -> Result<usize, String> {
+    let domain_filter = domain_filter.map(str::to_string);
+    with_browser(port, |browser, _page| async move {
+        let cookies = browser
+            .get_cookies()
+            .await
+            .map_err(|err| format!("failed to read cookies: {err}"))?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| "system time is before the unix epoch".to_string())?
+            .as_secs_f64();
+        let expires = now + ttl_days * 86_400.0;
+
+        let mut params = Vec::new();
+        for c in &cookies {
+            if !c.session {
+                continue;
+            }
+            if let Some(filter) = domain_filter.as_deref()
+                && !c.domain.contains(filter)
+            {
+                continue;
+            }
+            let mut builder = CookieParam::builder()
+                .name(&c.name)
+                .value(&c.value)
+                .domain(&c.domain)
+                .path(&c.path)
+                .secure(c.secure)
+                .http_only(c.http_only)
+                .expires(TimeSinceEpoch::new(expires));
+            if let Some(same_site) = c.same_site.clone() {
+                builder = builder.same_site(same_site);
+            }
+            params.push(
+                builder
+                    .build()
+                    .map_err(|err| format!("failed to build cookie param: {err}"))?,
+            );
+        }
+
+        let count = params.len();
+        if count > 0 {
+            browser
+                .set_cookies(params)
+                .await
+                .map_err(|err| format!("failed to set cookies: {err}"))?;
+        }
         Ok(count)
     })
 }

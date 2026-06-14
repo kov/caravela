@@ -6,6 +6,7 @@
 //! line and returns rather than failing, so `cargo test` stays green on hosts
 //! without them.
 
+use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -33,6 +34,40 @@ fn have(cmd: &str) -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+/// Minimal localhost HTTP server for navigate-status / cookie tests. Returns
+/// 404 for paths containing "missing", else 200, and sets a session cookie on
+/// every response. Runs (as a daemon thread) until the process exits.
+fn spawn_http_server() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind http server");
+    let port = listener.local_addr().expect("local addr").port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let request = String::from_utf8_lossy(&buf[..n]);
+            let first_line = request.lines().next().unwrap_or("");
+            let (status_line, body) = if first_line.contains("missing") {
+                ("404 Not Found", "<html><body>nope</body></html>")
+            } else {
+                (
+                    "200 OK",
+                    "<html><body><main><h1>served page</h1></main></body></html>",
+                )
+            };
+            let response = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: text/html\r\n\
+                 Set-Cookie: caravela_it=1; Path=/\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    port
 }
 
 fn unique_root(tag: &str) -> PathBuf {
@@ -113,10 +148,11 @@ fn browse_session_end_to_end() {
         "</main></body></html>"
     );
 
-    let final_url = actions::navigate(port, url).expect("navigate");
+    let nav = actions::navigate(port, url).expect("navigate");
     assert!(
-        final_url.starts_with("data:text/html"),
-        "final url: {final_url}"
+        nav.url.starts_with("data:text/html"),
+        "final url: {}",
+        nav.url
     );
 
     // content (semantic main extraction)
@@ -134,7 +170,16 @@ fn browse_session_end_to_end() {
     assert_eq!(tiny.text.chars().count(), 5);
 
     // current url
-    assert_eq!(actions::current_url(port).expect("url"), final_url);
+    assert_eq!(actions::current_url(port).expect("url"), nav.url);
+
+    // exists
+    assert!(actions::exists(port, "h1").expect("exists h1"));
+    assert!(!actions::exists(port, ".nope").expect("exists missing"));
+
+    // eval_value returns structured JSON
+    let val = actions::eval_value(port, "({a: 1, b: [2, 3]})").expect("eval_value");
+    assert_eq!(val["a"], 1);
+    assert_eq!(val["b"][1], 3);
 
     // eval
     let h1 = actions::eval(port, "document.querySelector('h1').textContent").expect("eval");
@@ -205,6 +250,35 @@ fn browse_session_end_to_end() {
     assert!(exported >= 1, "exported {exported}");
     let dump = std::fs::read_to_string(&export_path).expect("read export");
     assert!(dump.contains("caravela_test"), "export was: {dump}");
+
+    // Real HTTP: navigate returns status codes, and cookies persist.
+    let http = spawn_http_server();
+    let ok = actions::navigate(port, &format!("http://127.0.0.1:{http}/ok")).expect("nav ok");
+    assert_eq!(ok.status, Some(200), "status was {:?}", ok.status);
+    let served = actions::content(port, 16000, false).expect("served content");
+    assert!(served.text.contains("served page"), "{:?}", served.text);
+
+    let missing =
+        actions::navigate(port, &format!("http://127.0.0.1:{http}/missing")).expect("nav 404");
+    assert_eq!(missing.status, Some(404), "status was {:?}", missing.status);
+
+    // The server sets a session cookie; persist should make it durable.
+    let persisted = actions::cookies_persist(port, Some("127.0.0.1"), 30.0).expect("persist");
+    assert!(persisted >= 1, "persisted {persisted}");
+
+    let persisted_path = root.join("persisted.json");
+    actions::cookies_export(port, &persisted_path).expect("export persisted");
+    let stored: Vec<actions::StoredCookie> =
+        serde_json::from_str(&std::fs::read_to_string(&persisted_path).expect("read persisted"))
+            .expect("parse persisted");
+    let it = stored
+        .iter()
+        .find(|c| c.name == "caravela_it")
+        .expect("served cookie should be present");
+    assert!(
+        it.expires.is_some(),
+        "cookie should be durable after persist"
+    );
 }
 
 #[test]

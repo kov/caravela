@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::util::{is_pid_alive, terminate_pid};
+use crate::util::{acquire_lock, is_pid_alive, terminate_pid};
 
 /// Default CDP remote-debugging port.
 pub const DEFAULT_PORT: u16 = 9222;
@@ -25,6 +25,7 @@ pub struct BrowseSession {
 pub struct SessionManager {
     browse_dir: PathBuf,
     state_file: PathBuf,
+    lock_file: PathBuf,
 }
 
 impl SessionManager {
@@ -34,6 +35,7 @@ impl SessionManager {
         let browse_dir = browse_dir.into();
         Self {
             state_file: browse_dir.join("session.state"),
+            lock_file: browse_dir.join("session.lock"),
             browse_dir,
         }
     }
@@ -119,6 +121,31 @@ impl SessionManager {
         };
         self.write_state(&session)?;
         Ok(session)
+    }
+
+    /// Return the running session if there is one, otherwise start a new one.
+    ///
+    /// Concurrency-safe: the check-and-start is serialised by an advisory file
+    /// lock, so concurrent callers reuse one shared browser rather than racing
+    /// to launch two Chrome processes against the same profile.
+    pub fn ensure_running(
+        &self,
+        binary: &Path,
+        profile_dir: &Path,
+        port: u16,
+        launch_env: &[(String, String)],
+        extra_args: &[String],
+    ) -> Result<BrowseSession, String> {
+        if let Some(session) = self.status()? {
+            return Ok(session);
+        }
+        self.ensure_browse_dir()?;
+        let _lock = acquire_lock(&self.lock_file)?;
+        // Re-check under the lock in case another process started it first.
+        if let Some(session) = self.status()? {
+            return Ok(session);
+        }
+        self.start(binary, profile_dir, port, launch_env, extra_args)
     }
 
     pub fn stop(&self) -> Result<(), String> {

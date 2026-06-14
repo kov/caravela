@@ -131,6 +131,15 @@ enum CookiesCmd {
     Export { path: PathBuf },
     /// Import cookies from a JSON file.
     Import { path: PathBuf },
+    /// Make session cookies durable so a login survives browser restarts.
+    Persist {
+        /// Only persist cookies whose domain contains this substring.
+        #[arg(long)]
+        domain: Option<String>,
+        /// Lifetime to give persisted cookies, in days.
+        #[arg(long, default_value_t = 30.0)]
+        days: f64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -180,8 +189,11 @@ fn dispatch(cli: Cli) -> Result<(), String> {
     match cli.command {
         Commands::Session(cmd) => session(&config, cmd),
         Commands::Navigate { url } => {
-            let final_url = actions::navigate(port(&config)?, &url)?;
-            println!("{final_url}");
+            let result = actions::navigate(port(&config)?, &url)?;
+            println!("{}", result.url);
+            if let Some(status) = result.status {
+                println!("HTTP {status}");
+            }
             Ok(())
         }
         Commands::Content { full, max_chars } => {
@@ -285,8 +297,16 @@ fn session(config: &CaravelaConfig, cmd: SessionCmd) -> Result<(), String> {
                 extra_args.push("--force-device-scale-factor=1".to_string());
             }
 
-            let session = manager.start(&binary, &profile, port, &launch_env, &extra_args)?;
-            println!("session started");
+            // Idempotent: reuse a running session rather than erroring, so
+            // concurrent callers share one browser.
+            let already_running = manager.status()?.is_some();
+            let session =
+                manager.ensure_running(&binary, &profile, port, &launch_env, &extra_args)?;
+            if already_running {
+                println!("session already running");
+            } else {
+                println!("session started");
+            }
             println!("  pid: {}", session.pid);
             println!("  port: {}", session.port);
             println!("  profile: {}", session.profile_dir.display());
@@ -350,6 +370,11 @@ fn cookies(config: &CaravelaConfig, cmd: CookiesCmd) -> Result<(), String> {
         CookiesCmd::Import { path } => {
             let n = actions::cookies_import(p, &path)?;
             println!("imported {n} cookies");
+            Ok(())
+        }
+        CookiesCmd::Persist { domain, days } => {
+            let n = actions::cookies_persist(p, domain.as_deref(), days)?;
+            println!("persisted {n} cookies");
             Ok(())
         }
     }
