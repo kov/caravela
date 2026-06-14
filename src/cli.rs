@@ -318,10 +318,10 @@ fn wait(
     load: bool,
     timeout: u64,
 ) -> Result<(), String> {
-    let p = port(config)?;
+    // Validate the argument combination before requiring a running session.
     match (selector, load) {
         (Some(sel), _) => {
-            if actions::wait_selector(p, &sel, timeout)? {
+            if actions::wait_selector(port(config)?, &sel, timeout)? {
                 println!("found");
                 Ok(())
             } else {
@@ -331,7 +331,7 @@ fn wait(
             }
         }
         (None, true) => {
-            actions::wait_load(p, timeout)?;
+            actions::wait_load(port(config)?, timeout)?;
             println!("ok");
             Ok(())
         }
