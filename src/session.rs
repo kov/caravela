@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::util::{acquire_lock, is_pid_alive, terminate_pid};
+use crate::util::{acquire_lock, is_pid_alive, is_pid_command, pid_command, terminate_pid};
 
 /// Default CDP remote-debugging port.
 pub const DEFAULT_PORT: u16 = 9222;
@@ -20,6 +20,22 @@ pub struct BrowseSession {
     pub pid: u32,
     pub port: u16,
     pub profile_dir: PathBuf,
+    /// Command name of the browser process, captured at launch. `None` for
+    /// state files written before comm tracking existed.
+    pub comm: Option<String>,
+}
+
+impl BrowseSession {
+    /// True if the recorded pid still belongs to the browser process that was
+    /// launched. Pids are recycled across reboots, so a bare liveness check
+    /// would trust a stale state file — and `stop` could then signal an
+    /// unrelated process.
+    fn is_live(&self) -> bool {
+        match &self.comm {
+            Some(comm) => is_pid_command(self.pid, comm),
+            None => is_pid_alive(self.pid),
+        }
+    }
 }
 
 pub struct SessionManager {
@@ -50,13 +66,14 @@ impl SessionManager {
     ) -> Result<BrowseSession, String> {
         self.ensure_browse_dir()?;
 
-        if let Some(existing) = self.read_state()?
-            && is_pid_alive(existing.pid)
-        {
-            return Err(format!(
-                "browse session already running (pid={}, port={})",
-                existing.pid, existing.port
-            ));
+        if let Some(existing) = self.read_state()? {
+            if existing.is_live() {
+                return Err(format!(
+                    "browse session already running (pid={}, port={})",
+                    existing.pid, existing.port
+                ));
+            }
+            let _ = fs::remove_file(&self.state_file);
         }
 
         fs::create_dir_all(profile_dir).map_err(|err| {
@@ -118,6 +135,7 @@ impl SessionManager {
             pid,
             port,
             profile_dir: profile_dir.to_path_buf(),
+            comm: pid_command(pid),
         };
         self.write_state(&session)?;
         Ok(session)
@@ -152,7 +170,12 @@ impl SessionManager {
         let Some(session) = self.read_state()? else {
             return Ok(());
         };
-        let _ = terminate_pid(session.pid);
+        // Only signal the pid if it still belongs to the launched browser —
+        // it may have been recycled by an unrelated process since the state
+        // was written.
+        if session.is_live() {
+            let _ = terminate_pid(session.pid);
+        }
         let _ = fs::remove_file(&self.state_file);
         Ok(())
     }
@@ -161,7 +184,7 @@ impl SessionManager {
         let Some(session) = self.read_state()? else {
             return Ok(None);
         };
-        if !is_pid_alive(session.pid) {
+        if !session.is_live() {
             let _ = fs::remove_file(&self.state_file);
             return Ok(None);
         }
@@ -190,6 +213,7 @@ impl SessionManager {
         let mut pid = None;
         let mut port = None;
         let mut profile_dir = None;
+        let mut comm = None;
 
         for line in text.lines() {
             let mut parts = line.splitn(2, '=');
@@ -199,6 +223,7 @@ impl SessionManager {
                 "pid" => pid = value.parse::<u32>().ok(),
                 "port" => port = value.parse::<u16>().ok(),
                 "profile_dir" => profile_dir = Some(PathBuf::from(value)),
+                "comm" => comm = Some(value.to_string()),
                 _ => {}
             }
         }
@@ -207,6 +232,7 @@ impl SessionManager {
             pid: pid.ok_or_else(|| "state missing pid".to_string())?,
             port: port.ok_or_else(|| "state missing port".to_string())?,
             profile_dir: profile_dir.ok_or_else(|| "state missing profile_dir".to_string())?,
+            comm,
         };
         Ok(Some(session))
     }
@@ -217,12 +243,15 @@ impl SessionManager {
     }
 
     fn write_state(&self, session: &BrowseSession) -> Result<(), String> {
-        let body = format!(
+        let mut body = format!(
             "pid={}\nport={}\nprofile_dir={}\n",
             session.pid,
             session.port,
             session.profile_dir.display(),
         );
+        if let Some(comm) = &session.comm {
+            body.push_str(&format!("comm={comm}\n"));
+        }
         fs::write(&self.state_file, body)
             .map_err(|err| format!("failed to write {}: {err}", self.state_file.display()))
     }
@@ -296,6 +325,52 @@ mod tests {
 
         assert!(manager.status().expect("status should work").is_none());
         assert!(!dir.join("session.state").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_cleans_state_when_pid_was_recycled() {
+        let dir = unique_temp_dir("recycled-pid");
+        fs::create_dir_all(&dir).expect("dir should exist");
+        let manager = SessionManager::new(&dir);
+        // The pid is alive (this test process) but its command name no longer
+        // matches the recorded one — the pid was recycled, e.g. across a
+        // reboot.
+        fs::write(
+            dir.join("session.state"),
+            format!(
+                "pid={}\nport=9222\nprofile_dir=/tmp/test\ncomm=chrome\n",
+                std::process::id()
+            ),
+        )
+        .expect("state should be written");
+
+        assert!(manager.status().expect("status should work").is_none());
+        assert!(!dir.join("session.state").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_falls_back_to_pid_check_without_comm() {
+        let dir = unique_temp_dir("legacy-state");
+        fs::create_dir_all(&dir).expect("dir should exist");
+        let manager = SessionManager::new(&dir);
+        // State files written before comm tracking have no comm key; a live
+        // pid is then trusted as before.
+        fs::write(
+            dir.join("session.state"),
+            format!(
+                "pid={}\nport=9222\nprofile_dir=/tmp/test\n",
+                std::process::id()
+            ),
+        )
+        .expect("state should be written");
+
+        let session = manager
+            .status()
+            .expect("status should work")
+            .expect("legacy state with live pid should be trusted");
+        assert_eq!(session.comm, None);
         let _ = fs::remove_dir_all(&dir);
     }
 }

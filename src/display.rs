@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::util::{acquire_lock, is_pid_alive, terminate_pid};
+use crate::util::{acquire_lock, is_pid_command, terminate_pid};
 
 /// Default RDP listen address for the managed display.
 pub const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:3389";
@@ -20,12 +20,26 @@ pub const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:3389";
 /// Wayland socket name created by the managed compositor.
 const WAYLAND_SOCKET: &str = "caravela-wayland-0";
 
+/// Command name of the compositor process recorded in the state file.
+const WESTON_COMMAND: &str = "weston";
+
 #[derive(Debug, Clone)]
 pub struct DisplaySession {
     pub weston_pid: u32,
     pub runtime_dir: PathBuf,
     pub wayland_socket: String,
     pub listen_addr: String,
+}
+
+impl DisplaySession {
+    /// True if the recorded pid still belongs to a weston process and the
+    /// compositor's Wayland socket still exists. Pids are recycled across
+    /// reboots, so a bare liveness check would trust a stale state file and
+    /// point browsers at a socket that is gone.
+    fn is_live(&self) -> bool {
+        is_pid_command(self.weston_pid, WESTON_COMMAND)
+            && self.runtime_dir.join(&self.wayland_socket).exists()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -61,10 +75,11 @@ impl DisplayManager {
     pub fn start(&self, listen_addr: &str) -> Result<DisplaySession, String> {
         self.ensure_display_dir()?;
 
-        if let Some(existing) = self.read_state()?
-            && is_pid_alive(existing.weston_pid)
-        {
-            return Err("display session already running".to_string());
+        if let Some(existing) = self.read_state()? {
+            if existing.is_live() {
+                return Err("display session already running".to_string());
+            }
+            let _ = fs::remove_file(&self.state_file);
         }
 
         let runtime_dir = self.display_dir.join("runtime");
@@ -109,20 +124,30 @@ impl DisplayManager {
             .stdout(Stdio::from(weston_log))
             .stderr(Stdio::from(weston_log_err));
 
-        let weston_child = weston_cmd
+        let mut weston_child = weston_cmd
             .spawn()
             .map_err(|err| format!("failed to launch weston: {err}"))?;
+        let weston_pid = weston_child.id();
+
+        // `try_wait` rather than a signal-based liveness check: a dead child
+        // is a zombie until reaped, and zombies still accept signals.
+        let mut weston_exited = || -> Result<bool, String> {
+            weston_child
+                .try_wait()
+                .map(|status| status.is_some())
+                .map_err(|err| format!("failed to check weston status: {err}"))
+        };
 
         let wayland_socket_path = runtime_dir.join(WAYLAND_SOCKET);
         let deadline = Instant::now() + Duration::from_secs(8);
         while !wayland_socket_path.exists() {
-            if !is_pid_alive(weston_child.id()) {
+            if weston_exited()? {
                 return Err(
                     "weston exited before creating wayland socket; check display logs".to_string(),
                 );
             }
             if Instant::now() >= deadline {
-                let _ = terminate_pid(weston_child.id());
+                let _ = terminate_pid(weston_pid);
                 return Err(format!(
                     "weston socket {} was not created in time",
                     wayland_socket_path.display()
@@ -132,12 +157,12 @@ impl DisplayManager {
         }
 
         thread::sleep(Duration::from_millis(250));
-        if !is_pid_alive(weston_child.id()) {
+        if weston_exited()? {
             return Err("weston exited during startup; check display logs".to_string());
         }
 
         let session = DisplaySession {
-            weston_pid: weston_child.id(),
+            weston_pid,
             runtime_dir,
             wayland_socket: WAYLAND_SOCKET.to_string(),
             listen_addr: listen_addr.to_string(),
@@ -169,7 +194,11 @@ impl DisplayManager {
         let Some(session) = self.read_state()? else {
             return Ok(());
         };
-        let _ = terminate_pid(session.weston_pid);
+        // Only signal the pid if it still belongs to weston — it may have
+        // been recycled by an unrelated process since the state was written.
+        if is_pid_command(session.weston_pid, WESTON_COMMAND) {
+            let _ = terminate_pid(session.weston_pid);
+        }
         let _ = fs::remove_file(&self.state_file);
         Ok(())
     }
@@ -182,7 +211,7 @@ impl DisplayManager {
             });
         };
 
-        if !is_pid_alive(session.weston_pid) {
+        if !session.is_live() {
             let _ = fs::remove_file(&self.state_file);
             return Ok(DisplayStatus {
                 running: false,
@@ -336,7 +365,7 @@ fn parse_listen_addr(value: &str) -> Result<(String, u16), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DisplayManager, parse_listen_addr};
+    use super::{DisplayManager, DisplaySession, parse_listen_addr};
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -357,6 +386,35 @@ mod tests {
         let status = manager.status().expect("status should work");
         assert!(!status.running);
         assert!(status.session.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_clears_state_when_pid_was_recycled() {
+        let dir = unique_temp_dir("status-recycled-pid");
+        let runtime_dir = dir.join("runtime");
+        fs::create_dir_all(&runtime_dir).expect("runtime dir should exist");
+        let manager = DisplayManager::new(&dir);
+
+        // The recorded pid is alive (this test process) and the socket file
+        // exists, but the pid does not belong to weston — the pid was
+        // recycled, e.g. across a reboot.
+        let socket = runtime_dir.join("caravela-wayland-0");
+        fs::write(&socket, "").expect("socket placeholder should be written");
+        let session = DisplaySession {
+            weston_pid: std::process::id(),
+            runtime_dir,
+            wayland_socket: "caravela-wayland-0".to_string(),
+            listen_addr: "127.0.0.1:3389".to_string(),
+        };
+        manager
+            .write_state(&session)
+            .expect("state should be written");
+
+        let status = manager.status().expect("status should work");
+        assert!(!status.running);
+        assert!(status.session.is_none());
+        assert!(!dir.join("session.state").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
